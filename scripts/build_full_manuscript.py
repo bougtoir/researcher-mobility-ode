@@ -882,7 +882,22 @@ def load_pnr_full():
 
 
 def load_data():
-    cohort = _apply_display_names(pd.read_csv(BASE_DIR / "data" / "cohort" / "cohort.csv"), cols=("origin_group", "recent_group"))
+    _cohort_path = BASE_DIR / "data" / "cohort" / "cohort.csv"
+    _summary_path = BASE_DIR / "data" / "cohort" / "cohort_summary.csv"
+    if _cohort_path.exists():
+        _raw = _apply_display_names(pd.read_csv(_cohort_path), cols=("origin_group", "recent_group"))
+        cohort = _raw.groupby("origin_group").agg(
+            n=("author_id", "count"), works=("n_ai_works", "sum"), active=("active", "sum"),
+            hits=("hit", "sum"), pis=("pi", "sum"), career_start_mean=("career_start", "mean"),
+            abroad=("abroad", "sum")).reset_index()
+    elif _summary_path.exists():
+        # Public-repository path: author-level cohort is not redistributed; the
+        # committed per-group aggregate carries the same fields Table 1 needs.
+        cohort = _apply_display_names(pd.read_csv(_summary_path).rename(
+            columns={"n_ai_works": "works", "hit": "hits", "pi": "pis"}), cols=("origin_group",))
+        cohort = cohort.sort_values("origin_group").reset_index(drop=True)
+    else:
+        raise FileNotFoundError("Neither data/cohort/cohort.csv nor the committed aggregate data/cohort/cohort_summary.csv is present; cannot regenerate the manuscript.")
     eq = _apply_display_names(pd.read_csv(ENDOG / "equilibrium_summary.csv"))
     sat_eq = _apply_display_names(pd.read_csv(SAT / "equilibrium_summary.csv")) if (SAT / "equilibrium_summary.csv").exists() else None
     top_t = _apply_display_names(pd.read_csv(ENDOG / "top_transitions_T.csv"))
@@ -1656,7 +1671,7 @@ def compute_context(cohort, eq, sat_eq, top_t, pnr_closest, period_compare, poli
     tm = eq.assign(tm=eq["T_equilibrium"] / eq["M_threshold"]).sort_values("tm")
     tm_min_group, tm_min = tm["group"].iloc[0], float(tm["tm"].iloc[0])
     tm_max_group, tm_max = tm["group"].iloc[-1], float(tm["tm"].iloc[-1])
-    shares = cohort.groupby("origin_group").agg(n=("author_id", "count"), pis=("pi", "sum"), hits=("hit", "sum"), active=("active", "sum"))
+    shares = cohort.set_index("origin_group")[["n", "pis", "hits", "active"]]
     pi_share_min, pi_share_max = float((shares["pis"] / shares["n"]).min()), float((shares["pis"] / shares["n"]).max())
     hit_share_min, hit_share_max = float((shares["hits"] / shares["n"]).min()), float((shares["hits"] / shares["n"]).max())
     ratio = eq.set_index("group")["T_equilibrium"] / shares["active"].reindex(eq["group"]).values
@@ -2083,15 +2098,7 @@ def _data_availability_text(blinded=False):
 
 def _descriptive_table(cohort):
     """Return DataFrame of descriptive statistics per group."""
-    grp = cohort.groupby("origin_group").agg(
-        n=("author_id", "count"),
-        works=("n_ai_works", "sum"),
-        active=("active", "sum"),
-        hits=("hit", "sum"),
-        pis=("pi", "sum"),
-        career_start_mean=("career_start", "mean"),
-        abroad=("abroad", "sum"),
-    ).reset_index()
+    grp = cohort[["origin_group", "n", "works", "active", "hits", "pis", "career_start_mean", "abroad"]].copy()
     grp["career_start_mean"] = grp["career_start_mean"].round(1)
     grp = grp.rename(columns={"origin_group": "Group"})
     return grp
@@ -2249,7 +2256,7 @@ def _add_docx_body(doc, data, fig_paths, blinded=False, registry=None):
     pi_proxy = load_pi_proxy()
     m_sens = load_m_sensitivity()
     mv = load_measurement_validity()
-    n_authors = len(cohort)
+    n_authors = int(cohort["n"].sum())
 
     def para(text=""):
         p = doc.add_paragraph()
@@ -2563,9 +2570,15 @@ def _add_docx_body(doc, data, fig_paths, blinded=False, registry=None):
         # Share of cohort authors with >1 macro-region in at least one year.
         # MOBILITY_MULTISTATE counts states, not authors, so read the cohort sidecar.
         _ayg_path = Path("data/cohort/author_year_groups.json")
+        _glob_path = Path("data/cohort/cohort_globals.json")
         if _ayg_path.exists():
             _ayg = json.load(open(_ayg_path))
             ms7["multi_share"] = sum(1 for v in _ayg.values() if any(len(gs) > 1 for _y, gs in v)) / len(_ayg)
+        elif _glob_path.exists() and not (BASE_DIR / "data" / "cohort" / "cohort.csv").exists():
+            # Public aggregate path only: the committed share is the canonical
+            # cohort's value. A re-extracted cohort without the author-year
+            # sidecar must not inherit it silently.
+            ms7["multi_share"] = float(json.load(open(_glob_path))["multi_affiliation_author_share"])
         else:
             ms7["multi_share"] = float("nan")
     if mv["PI_SENSITIVITY"] is not None:
@@ -2587,7 +2600,8 @@ def _add_docx_body(doc, data, fig_paths, blinded=False, registry=None):
              f"(recomputing M inside each rule instead makes {ms7.get('tm_min_group_rawM', 'a different region')} lowest, because its small pool of independent groups shrinks its M-that variant conflates the origin question with threshold construction and is flagged in the repository tables). "
              f"In all {ms7.get('n_cells', 0)} group-rule cells, no macro-region's aggregate p_abroad crosses the 50% direction ({ms7.get('n_reversed', 0)} reversals); individual authors do change assigned origin (baseline agreement 94-99.8%), so the stability is at the level of the regional statistics the model consumes, not individual trajectories, and is not a full validation of origin estimation.")
     p = para("Multi-affiliation and missingness. "
-             f"{ms7.get('multi_share', 0) * 100:.1f}% of cohort authors record affiliations in more than one macro-region in at least one year; fractional and exclusion specifications change the outputs by at most a few percent, so multi-affiliation is a measurement ambiguity to disclose rather than a driver of results. "
+             + (f"{ms7['multi_share'] * 100:.1f}% of cohort authors record affiliations in more than one macro-region in at least one year; " if pd.notna(ms7.get("multi_share")) else "The share of authors recording affiliations in more than one macro-region is not recomputed in this build; ")
+             + "fractional and exclusion specifications change the outputs by at most a few percent, so multi-affiliation is a measurement ambiguity to disclose rather than a driver of results. "
              f"Country is missing on {ms7.get('miss_country', 0) * 100:.1f}% of cohort authorship rows (non-random, concentrated in earlier years), {ms7.get('left_censor', 0) * 100:.1f}% of authors have careers left-censored at the 2000 window edge, and {ms7.get('span_lt5', 0) * 100:.0f}% of observed spans are shorter than five years. "
              "The first two push the reported rates toward underestimates of mobility; the short spans widen the bootstrap intervals, which is one reason rankings are reported rather than precise margins.")
     globals()['_MS7_CACHE'] = ms7
@@ -3459,7 +3473,7 @@ def write_cover_letter(output_dir, data, manuscript_path=None):
         "3. Clarity and readability. The manuscript was restructured for an informetrics audience: the Introduction follows mobility-as-informetric-subject, measurement ambiguity, the individual-to-community gap, the methodological contribution, the case choice, and the research questions; the Discussion now runs principal findings, comparison with existing informetric research, methodological contribution, implications for research evaluation, conditional policy implications, limitations and future validation. "
         "Terminology was unified (research macro-region, active pool, minimum viable coauthor scale, model-implied viability boundary, boundary proximity), sentences and paragraphs were shortened, and the text is in the first person singular throughout.",
         "On substance, the paper is unchanged: it reports a reproducible measurement pipeline - career-transition rates, a calibrated six-compartment model, and the T/M and boundary-proximity diagnostic pair - calibrated on "
-        f"{len(cohort):,} OpenAlex AI/ML authors across {len(eq)} research macro-regions, with every operational definition stress-tested in the main results. "
+        f"{int(cohort['n'].sum()):,} OpenAlex AI/ML authors across {len(eq)} research macro-regions, with every operational definition stress-tested in the main results. "
         f"Dropout, not outflow, is the most elastic lever in {ctx['d_gt_alpha_groups']} of {len(eq)} macro-regions, and the T/M ranking's dependence on the operational M is quantified, not asserted away. "
         "The manuscript claims no validated predictive power; it is a monitoring diagnostic.",
         "All results are reproducible from the public repository named in the Data and Code Availability statement; a single script regenerates every number, figure and table. "
