@@ -2574,7 +2574,10 @@ def _add_docx_body(doc, data, fig_paths, blinded=False, registry=None):
         if _ayg_path.exists():
             _ayg = json.load(open(_ayg_path))
             ms7["multi_share"] = sum(1 for v in _ayg.values() if any(len(gs) > 1 for _y, gs in v)) / len(_ayg)
-        elif _glob_path.exists():
+        elif _glob_path.exists() and not (BASE_DIR / "data" / "cohort" / "cohort.csv").exists():
+            # Public aggregate path only: the committed share is the canonical
+            # cohort's value. A re-extracted cohort without the author-year
+            # sidecar must not inherit it silently.
             ms7["multi_share"] = float(json.load(open(_glob_path))["multi_affiliation_author_share"])
         else:
             ms7["multi_share"] = float("nan")
@@ -2597,7 +2600,8 @@ def _add_docx_body(doc, data, fig_paths, blinded=False, registry=None):
              f"(recomputing M inside each rule instead makes {ms7.get('tm_min_group_rawM', 'a different region')} lowest, because its small pool of independent groups shrinks its M-that variant conflates the origin question with threshold construction and is flagged in the repository tables). "
              f"In all {ms7.get('n_cells', 0)} group-rule cells, no macro-region's aggregate p_abroad crosses the 50% direction ({ms7.get('n_reversed', 0)} reversals); individual authors do change assigned origin (baseline agreement 94-99.8%), so the stability is at the level of the regional statistics the model consumes, not individual trajectories, and is not a full validation of origin estimation.")
     p = para("Multi-affiliation and missingness. "
-             f"{ms7.get('multi_share', 0) * 100:.1f}% of cohort authors record affiliations in more than one macro-region in at least one year; fractional and exclusion specifications change the outputs by at most a few percent, so multi-affiliation is a measurement ambiguity to disclose rather than a driver of results. "
+             + (f"{ms7['multi_share'] * 100:.1f}% of cohort authors record affiliations in more than one macro-region in at least one year; " if pd.notna(ms7.get("multi_share")) else "The share of authors recording affiliations in more than one macro-region is not recomputed in this build; ")
+             + "fractional and exclusion specifications change the outputs by at most a few percent, so multi-affiliation is a measurement ambiguity to disclose rather than a driver of results. "
              f"Country is missing on {ms7.get('miss_country', 0) * 100:.1f}% of cohort authorship rows (non-random, concentrated in earlier years), {ms7.get('left_censor', 0) * 100:.1f}% of authors have careers left-censored at the 2000 window edge, and {ms7.get('span_lt5', 0) * 100:.0f}% of observed spans are shorter than five years. "
              "The first two push the reported rates toward underestimates of mobility; the short spans widen the bootstrap intervals, which is one reason rankings are reported rather than precise margins.")
     globals()['_MS7_CACHE'] = ms7
